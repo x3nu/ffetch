@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() { echo "Usage: $(basename "$0") [--ascii] <file>" >&2; exit 1; }
+
+target=""
+force_ascii=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ascii) force_ascii=1; shift ;;
+    --)      shift; [[ $# -eq 1 && -z "$target" ]] || usage; target="$1"; shift ;;
+    -*)      usage ;;
+    *)       [[ -z "$target" ]] || usage; target="$1"; shift ;;
+  esac
+done
+
+[[ -n "$target" ]] || usage
+[[ -e "$target" || -L "$target" ]] || { echo "File not found: $target" >&2; exit 1; }
+# Keep names such as "-x.png" from being read as options
+[[ "$target" == -* ]] && target="./$target"
+
+RST="" BOLD="" DIM="" C_ACCENT="" C_DIR="" C_IMG="" C_TXT="" C_EXE="" C_BIN=""
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  RST=$'\033[0m'
+  BOLD=$'\033[1m'
+  DIM=$'\033[2m'
+  C_ACCENT=$'\033[36m'
+  C_DIR=$'\033[34m'
+  C_IMG=$'\033[35m'
+  C_TXT=$'\033[32m'
+  C_EXE=$'\033[33m'
+  C_BIN=$'\033[90m'
+fi
+
+ART_COLS=24
+ART_ROWS=10
+GAP="    "
+
+has_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+get_stat() {
+  case "$1" in
+    size)  stat -c '%s' "$target" ;;
+    perms) stat -c '%a (%A)' "$target" ;;
+    owner) stat -c '%U:%G' "$target" ;;
+    mtime) stat -c '%y' "$target" | cut -d'.' -f1 ;;
+    type)  stat -c '%F' "$target" ;;
+  esac
+}
+
+human_size() {
+  local bytes="$1"
+  if has_cmd numfmt; then
+    numfmt --to=iec-i --suffix=B "$bytes"
+  else
+    awk -v b="$bytes" 'BEGIN{
+      split("B KiB MiB GiB TiB", u); i=1;
+      while (b>=1024 && i<5) { b/=1024; i++ }
+      printf (i==1 ? "%d %s" : "%.1f %s"), b, u[i]
+    }'
+  fi
+}
+
+if [[ -d "$target" ]]; then
+  # Resolve ".", ".." and trailing slashes to the real folder name
+  base_name="$(basename "$(cd "$target" && pwd || printf '%s' "$target")")"
+else
+  base_name="$(basename "$target")"
+fi
+
+# A leading dot (".bashrc") does not start an extension
+ext=""
+[[ "$base_name" == ?*.* ]] && ext="${base_name##*.}"
+ext_lower="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
+
+mime_type="$(file -b --mime-type "$target" 2>/dev/null)" || mime_type="unknown"
+magic_desc="$(file -b "$target" 2>/dev/null | cut -c1-64)" || magic_desc="unknown"
+size_bytes="$(get_stat size)"
+size_human="$(human_size "$size_bytes")"
+perms="$(get_stat perms)"
+owner="$(get_stat owner)"
+mtime="$(get_stat mtime)"
+ftype="$(get_stat type)"
+
+extra_line=""
+if [[ -f "$target" && -r "$target" && "$size_bytes" -lt 10485760 ]]; then
+  sha=""
+  if has_cmd sha256sum; then
+    sha="$(sha256sum < "$target")"
+  fi
+  [[ -n "$sha" ]] && extra_line=" │ ${DIM}${sha:0:12}…${RST}"
+fi
+
+LOGO_COLOR="$C_BIN"
+ART=(
+  "  .--------."
+  "  |  FILE  |"
+  "  |  [  ]  |"
+  "  |        |"
+  "  '--------'"
+)
+
+if [[ -d "$target" ]]; then
+  LOGO_COLOR="$C_DIR"
+  ART=(
+    "   .------."
+    "  /        \\___"
+    "  |  FOLDER    |"
+    "  |            |"
+    "  '------------'"
+  )
+elif [[ -x "$target" && -f "$target" ]]; then
+  LOGO_COLOR="$C_EXE"
+  ART=(
+    "  +----------+"
+    "  | >_ EXEC  |"
+    "  |  $ ./run |"
+    "  |          |"
+    "  +----------+"
+  )
+else
+  case "$ext_lower" in
+    png|jpg|jpeg|webp|gif|svg)
+      LOGO_COLOR="$C_IMG"
+      ART=(
+        "  .----------."
+        "  |  /\\  /\\  |"
+        "  | /  \\/  \\ |"
+        "  |  IMG     |"
+        "  '----------'"
+      )
+      ;;
+    sh|bash|zsh|py|rs|go|c|cpp|js|ts|md|json|toml|yaml|yml)
+      LOGO_COLOR="$C_TXT"
+      ART=(
+        "  .----------."
+        "  | { code } |"
+        "  |  // text |"
+        "  |          |"
+        "  '----------'"
+      )
+      ;;
+  esac
+fi
+
+# Shorten long names to MAX_NAME characters, keeping a short extension visible
+MAX_NAME=30
+display_name="$base_name"
+if (( ${#display_name} > MAX_NAME )); then
+  tail=""
+  [[ -n "$ext" ]] && (( ${#ext} <= 10 )) && tail=".$ext"
+  display_name="${base_name:0:MAX_NAME - ${#tail} - 1}…${tail}"
+fi
+
+INFO=(
+  " │ ${BOLD}${C_ACCENT}${display_name}${RST}"
+  ""  # separator, filled in below
+  " │ ${ftype}"
+  "󰌕 │ ${mime_type}"
+  " │ ${size_human} (${size_bytes} B)"
+  "󱕵 │ ${perms}"
+  " │ ${owner}"
+  " │ ${mtime}"
+  "󱡄 │ ${magic_desc}"
+)
+[[ -n "$extra_line" ]] && INFO+=("$extra_line")
+
+width=0
+for line in "${INFO[@]}"; do
+  for code in "$RST" "$BOLD" "$DIM" "$C_ACCENT"; do
+    [[ -n "$code" ]] && line="${line//"$code"/}"
+  done
+  (( ${#line} > width )) && width=${#line}
+done
+printf -v separator '%*s' "$width" ''
+separator="${separator// /─}"
+
+prefix="${INFO[2]%%│*}"
+pos=${#prefix}
+INFO[1]="${separator:0:pos}┼${separator:pos+1}${RST}"
+
+can_kitty=0
+if (( force_ascii == 0 )) && [[ -t 1 ]] \
+   && [[ -n "${KITTY_WINDOW_ID:-}" || "${TERM:-}" == *kitty* ]]; then
+  can_kitty=1
+fi
+
+tmp_dir=""
+cleanup() { if [[ -n "$tmp_dir" ]]; then rm -rf "$tmp_dir"; fi; }
+trap cleanup EXIT
+
+preview_png=""
+if (( can_kitty )) && [[ -f "$target" ]]; then
+  tmp_dir="$(mktemp -d)"
+  out="$tmp_dir/thumb.png"
+  scale="scale='min(640,iw)':-1"
+  case "$mime_type" in
+    image/png)
+      preview_png="$target" ;;
+    image/*)
+      if has_cmd ffmpeg; then
+        ffmpeg -nostdin -loglevel error -y -i "$target" -frames:v 1 -vf "$scale" "$out" 2>/dev/null || true
+      fi
+      if [[ ! -s "$out" ]] && has_cmd magick; then
+        magick "${target}[0]" -resize '640x640>' "$out" 2>/dev/null || true
+      fi ;;
+    video/*)
+      if has_cmd ffmpeg; then
+        # Try 1s in, then the first frame for very short clips
+        for seek in 1 0; do
+          ffmpeg -nostdin -loglevel error -y -ss "$seek" -i "$target" -frames:v 1 -vf "$scale" "$out" 2>/dev/null || true
+          [[ -s "$out" ]] && break
+        done
+      fi ;;
+    application/pdf)
+      if has_cmd pdftoppm; then
+        pdftoppm -png -f 1 -l 1 -singlefile -r 96 "$target" "$tmp_dir/thumb" 2>/dev/null || true
+      fi ;;
+  esac
+  [[ -z "$preview_png" && -s "$out" ]] && preview_png="$out"
+fi
+
+draw_kitty_png() {
+  local img="$1" b64 len offset=0 more ctrl="a=T,f=100,t=d,c=$2,r=$3,C=1,q=2,"
+  b64="$(base64 < "$img" | tr -d '\n')"
+  len=${#b64}
+  while (( offset < len )); do
+    more=1
+    (( offset + 4096 >= len )) && more=0
+    printf '\033_G%sm=%d;%s\033\\' "$ctrl" "$more" "${b64:offset:4096}"
+    ctrl=""
+    offset=$(( offset + 4096 ))
+  done
+}
+
+echo ""
+
+if [[ -n "$preview_png" ]]; then
+  rows=$(( ART_ROWS > ${#INFO[@]} ? ART_ROWS : ${#INFO[@]} ))
+  col=$(( ART_COLS + ${#GAP} + 1 ))
+
+  for ((i = 0; i < rows; i++)); do printf '\n'; done
+  printf '\033[%dA\r' "$rows"
+
+  draw_kitty_png "$preview_png" "$ART_COLS" "$ART_ROWS"
+
+  for ((i = 0; i < rows; i++)); do
+    printf '\033[%dG%s\n' "$col" "${INFO[i]:-}"
+  done
+else
+  rows=$(( ${#ART[@]} > ${#INFO[@]} ? ${#ART[@]} : ${#INFO[@]} ))
+  art_width=0
+  for line in "${ART[@]}"; do
+    (( ${#line} > art_width )) && art_width=${#line}
+  done
+  for ((i = 0; i < rows; i++)); do
+    printf '%s%-*s%s%s%s\n' "$LOGO_COLOR" "$art_width" "${ART[i]:-}" "$RST" "   " "${INFO[i]:-}"
+  done
+fi
+
+echo ""
